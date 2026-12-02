@@ -6,10 +6,13 @@ from .protocol import ProtocolError, adapt, error_response, success_response
 
 
 class ICAPHandler(socketserver.StreamRequestHandler):
+    def send_continue(self):
+        self.wfile.write(b'ICAP/1.0 100 Continue\r\n\r\n')
+
     def handle(self):
         self.connection.settimeout(self.server.request_timeout)
         try:
-            http, body = adapt(self.rfile)
+            http, body = adapt(self.rfile, send_continue=self.send_continue)
             response = success_response(http, body)
         except ProtocolError as exc:
             response = error_response(exc.code)

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from email.utils import formatdate
 import re
 from typing import BinaryIO
@@ -78,7 +79,7 @@ def decimal(raw: bytes) -> int:
         raise ProtocolError('Decimal integer too long') from exc
 
 
-def body_offset(head: bytes) -> int:
+def parse_request_head(head: bytes) -> tuple[int, int | None]:
     start, headers = parse_head(head)
     parts = start.split(b' ')
     if len(parts) != 3 or parts[2] != b'ICAP/1.0':
@@ -94,8 +95,9 @@ def body_offset(head: bytes) -> int:
     if uri.path != '/decrypt':
         raise ProtocolError('Unknown service', 404)
     single(headers, b'host')
-    if values(headers, b'preview') or values(headers, b'transfer-encoding'):
-        raise ProtocolError('Preview and Transfer-Encoding are unsupported')
+    if values(headers, b'transfer-encoding'):
+        raise ProtocolError('ICAP Transfer-Encoding is unsupported')
+    preview = decimal(single(headers, b'preview')) if values(headers, b'preview') else None
     match = re.fullmatch(
         rb'res-hdr=0\s*,\s*res-body=([0-9]+)',
         single(headers, b'encapsulated'), re.I,
@@ -105,31 +107,30 @@ def body_offset(head: bytes) -> int:
     offset = decimal(match[1])
     if not 4 <= offset <= MAX_HEADER_BYTES:
         raise ProtocolError('HTTP header offset outside supported bounds')
-    return offset
+    return offset, preview
 
 
-def read_chunks(stream: BinaryIO, expected_length: int) -> bytes:
+def read_chunks(stream: BinaryIO, max_length: int, *, allow_ieof: bool = False) -> tuple[bytes, bool]:
     body = bytearray()
     while True:
         size_line = read_line(stream)[:-2]
-        if not re.fullmatch(rb'[0-9a-fA-F]+', size_line):
+        ieof = allow_ieof and re.fullmatch(rb'0+;[ \t]*ieof[ \t]*', size_line) is not None
+        if not ieof and not re.fullmatch(rb'[0-9a-fA-F]+', size_line):
             raise ProtocolError('Invalid chunk size; extensions are unsupported')
-        size = int(size_line, 16)
+        size = 0 if ieof else int(size_line, 16)
         if not size:
             if read_line(stream) != b'\r\n':
                 raise ProtocolError('Trailers are unsupported')
-            if len(body) != expected_length:
-                raise ProtocolError('Content-Length does not match chunked body')
-            return bytes(body)
-        if size > expected_length - len(body):
-            raise ProtocolError('Chunked body exceeds Content-Length')
+            return bytes(body), ieof
+        if size > max_length - len(body):
+            raise ProtocolError('Chunked data exceeds the allowed length')
         body.extend(read_exact(stream, size))
         if read_exact(stream, 2) != b'\r\n':
             raise ProtocolError('Missing chunk data CRLF')
 
 
-def adapt(stream: BinaryIO) -> tuple[bytes, bytes]:
-    offset = body_offset(read_head(stream))
+def adapt(stream: BinaryIO, *, send_continue: Callable[[], None] | None = None) -> tuple[bytes, bytes]:
+    offset, preview = parse_request_head(read_head(stream))
     raw_http = read_exact(stream, offset)
     status, headers = parse_head(raw_http)
     if not re.fullmatch(rb'HTTP/1\.[01] [0-9]{3}(?: [^\r\n]*)?', status):
@@ -137,7 +138,18 @@ def adapt(stream: BinaryIO) -> tuple[bytes, bytes]:
     length = decimal(single(headers, b'content-length'))
     if values(headers, b'transfer-encoding'):
         raise ProtocolError('HTTP Transfer-Encoding is unsupported')
-    body = read_chunks(stream, length)
+    if preview is None:
+        body, _ = read_chunks(stream, length)
+    else:
+        body, ieof = read_chunks(stream, min(preview, length), allow_ieof=True)
+        if not ieof:
+            if send_continue is None:
+                raise ProtocolError('Preview continuation requires a response callback')
+            send_continue()
+            remainder, _ = read_chunks(stream, length - len(body))
+            body += remainder
+    if len(body) != length:
+        raise ProtocolError('Content-Length does not match chunked body')
     plain = decrypt_body(body)
     if not body.startswith(b'ENC1'):
         return raw_http, body

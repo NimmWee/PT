@@ -3,7 +3,7 @@ import socket
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from tests.wire import assert_error, assert_success, exchange, http_headers, request
+from tests.wire import assert_error, assert_success, chunked, exchange, http_headers, request
 
 
 def encrypt(plain, key=bytes(range(32)), aad=None, *, nonce=bytes(range(12))):
@@ -68,6 +68,115 @@ def test_fragmented_tcp(server_address):
     assert_success(exchange(server_address, request(body), fragments=1), http_headers(plain), plain)
 
 
+def exchange_preview(address, preview, continuation, *, fragment_continuation=False):
+    with socket.create_connection(address, timeout=4) as client, client.makefile('rb') as reply:
+        client.sendall(preview)
+        assert reply.readline() == b'ICAP/1.0 100 Continue\r\n'
+        assert reply.readline() == b'\r\n'
+        if fragment_continuation:
+            for offset in range(0, len(continuation), 3):
+                client.sendall(continuation[offset:offset + 3])
+        else:
+            client.sendall(continuation)
+        return reply.read()
+
+
+@pytest.mark.parametrize('preview_size', [3, 4, 15, 16])
+def test_encrypted_preview(server_address, preview_size):
+    plain = bytes(range(32))
+    body = encrypt(plain)
+    preview = body[:preview_size]
+    wire = request(body, parts=[preview[:8], preview[8:]],
+                   extra=b'pReViEw: 16\r\n')
+    rest = chunked([body[preview_size:-5], body[-5:]])
+    response = exchange_preview(server_address, wire, rest, fragment_continuation=True)
+    assert_success(response, http_headers(plain), plain)
+
+
+@pytest.mark.parametrize('preview_size', [0, 3])
+def test_plain_preview(server_address, preview_size):
+    body = b'plain\x00\xff'
+    wire = request(body, parts=[body[:preview_size]],
+                   extra=f'Preview: {preview_size}\r\n'.encode())
+    response = exchange_preview(server_address, wire, chunked([body[preview_size:]]))
+    assert_success(response, http_headers(body), body)
+
+
+@pytest.mark.parametrize('delta', [-1, 1], ids=['63-bytes', '65-bytes'])
+def test_preview_continuation_length_mismatch(server_address, delta):
+    body = encrypt(bytes(32))
+    wire = request(body, parts=[body[:16]], extra=b'Preview: 16\r\n')
+    rest = body[16:-1] if delta < 0 else body[16:] + b'x'
+    assert_error(exchange_preview(server_address, wire, chunked([rest])), 400)
+    check_recovery(server_address)
+
+
+@pytest.mark.parametrize('length', [31, 32, 33, 64])
+def test_preview_enc1_container_boundaries(server_address, length):
+    if length == 31:
+        body = encrypt(b'')[:-1]
+    elif length == 64:
+        valid = encrypt(bytes(32))
+        body = valid[:-1] + bytes([valid[-1] ^ 1])
+    else:
+        plain = bytes(length - 32)
+        body = encrypt(plain)
+    wire = request(body, parts=[body[:16]], extra=b'Preview: 16\r\n')
+    response = exchange_preview(server_address, wire, chunked([body[16:]]))
+    if length in (32, 33):
+        assert_success(response, http_headers(plain), plain)
+    else:
+        assert_error(response, 400)
+        check_recovery(server_address)
+
+
+@pytest.mark.parametrize('preview', [b'', b'-1', b'x', b'16\r\nPreview: 16'])
+def test_invalid_preview_header(server_address, preview):
+    wire = request(b'abc', parts=[], extra=b'Preview: ' + preview + b'\r\n')
+    assert_error(exchange(server_address, wire, half_close=False), 400)
+
+
+@pytest.mark.parametrize('limit,preview', [(0, b'x'), (16, bytes(17))])
+def test_preview_exceeds_limit(server_address, limit, preview):
+    wire = request(bytes(32), parts=[preview], extra=f'Preview: {limit}\r\n'.encode())
+    assert_error(exchange(server_address, wire, half_close=False), 400)
+
+
+def test_malformed_preview_chunk(server_address):
+    body = b'ab'
+    wire = request(body, parts=[body[:1]], extra=b'Preview: 1\r\n')
+    wire = wire.replace(b'1\r\na\r\n0\r\n', b'1\r\naXX0\r\n')
+    assert_error(exchange(server_address, wire, half_close=False), 400)
+
+
+def test_malformed_continuation_chunk(server_address):
+    wire = request(b'ab', parts=[b'a'], extra=b'Preview: 1\r\n')
+    assert_error(exchange_preview(server_address, wire, b'1\r\nbXX0\r\n\r\n'), 400)
+
+
+@pytest.mark.parametrize('plain,encrypted,spare', [
+    (b'', False, 0), (b'plain\x00', False, 1), (b'decrypted\xff', True, 0),
+], ids=['empty', 'below-limit', 'encrypted-at-limit'])
+def test_complete_preview_with_ieof(server_address, plain, encrypted, spare):
+    body = encrypt(plain) if encrypted else plain
+    wire = request(body, extra=f'Preview: {len(body) + spare}\r\n'.encode())
+    wire = wire[:-len(b'0\r\n\r\n')] + b'0; ieof\r\n\r\n'
+    response = exchange(server_address, wire, half_close=False)
+    assert response.partition(b'\r\n')[0] == b'ICAP/1.0 200 OK'
+    assert_success(response, http_headers(plain), plain)
+
+
+def test_ieof_before_complete_body(server_address):
+    wire = request(b'ab', parts=[b'a'], extra=b'Preview: 1\r\n')
+    wire = wire[:-len(b'0\r\n\r\n')] + b'0; ieof\r\n\r\n'
+    assert_error(exchange(server_address, wire, half_close=False), 400)
+
+
+def test_ieof_in_continuation(server_address):
+    wire = request(b'ab', parts=[b'a'], extra=b'Preview: 1\r\n')
+    assert_error(exchange_preview(server_address, wire, b'1\r\nb\r\n0; ieof\r\n\r\n'), 400)
+
+
 @pytest.mark.parametrize('encrypted', [False, True])
 def test_large_binary(server_address, encrypted):
     plain = bytes(range(256)) * 4096
@@ -112,7 +221,6 @@ def test_authentication_then_valid(server_address, case):
     ({'method': b'OPTIONS'}, 405), ({'method': b'REQMOD'}, 405),
     ({'version': b'ICAP/2.0'}, 400), ({'uri': b'icap://localhost/other'}, 404),
     ({'uri': b'/decrypt'}, 400), ({'uri': b'http://localhost/decrypt'}, 400),
-    ({'extra': b'Preview: 0\r\n'}, 400),
 ])
 def test_bad_icap_request(server_address, changes, code):
     assert_error(exchange(server_address, request(b'abc', **changes)), code)
